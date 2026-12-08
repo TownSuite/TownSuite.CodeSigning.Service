@@ -8,6 +8,10 @@ library 'ts-jenkins-shared-library@main'
 // too high to ever apply. TownSuite/TownSuite.IssueTracker#17881.
 int builds_per_hour = townsuite.is_publishing_branch() ? 1 : 1000
 
+// The build's time limit comes from the shared library, so that it changes in one place for every
+// repository. TownSuite/TownSuite.IssueTracker#16449.
+int job_timeout = townsuite.job_timeout_minutes()
+
 pipeline {
     agent none
     options {
@@ -15,7 +19,7 @@ pipeline {
         copyArtifactPermission('*/TownSuite-Artifact-Publish')
         buildDiscarder(logRotator(numToKeepStr: '10'))
         timestamps()
-        timeout(time: 2, unit: 'HOURS')
+        timeout(time: job_timeout, unit: 'MINUTES')
     }
     environment {
         AUTOCONFIGURE_NUGET = 'true'
