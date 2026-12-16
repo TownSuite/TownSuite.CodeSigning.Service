@@ -142,6 +142,19 @@ namespace TownSuite.CodeSigning.ClientTests
         }
 
         [Test]
+        public async Task Embedded_SignedFileShorterThanTheOriginal_ReplacesAllOfIt()
+        {
+            byte[] signedBytes = File.ReadAllBytes(Path.Combine(TestContext.CurrentContext.TestDirectory, "test_already_signed.dll"));
+            string filePath = Path.Combine(_tempDir, "app.dll");
+            File.WriteAllBytes(filePath, new byte[signedBytes.Length + 1000]);
+
+            var failures = await RunPipeline(signedBytes, filePath, detached: false);
+
+            Assert.That(failures, Is.Empty);
+            Assert.That(File.ReadAllBytes(filePath), Is.EqualTo(signedBytes));
+        }
+
+        [Test]
         public async Task Embedded_SignedFileReturned_IsVerifiedAndSucceeds()
         {
             byte[] signedBytes = File.ReadAllBytes(Path.Combine(TestContext.CurrentContext.TestDirectory, "test_already_signed.dll"));
@@ -164,7 +177,7 @@ namespace TownSuite.CodeSigning.ClientTests
             Assert.Multiple(() =>
             {
                 Assert.That(failures, Has.Length.EqualTo(1));
-                Assert.That(failures[0].Message, Does.Contain("missing a digital signature"));
+                Assert.That(failures[0].Message, Does.Contain("no digital signature"));
             });
         }
     }

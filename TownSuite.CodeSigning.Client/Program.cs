@@ -16,6 +16,7 @@ bool quickFail = false;
 bool ignoreFailures = false;
 bool ignoreCerts = false;
 bool detached = false;
+bool status = false;
 int timeoutInMs = 10000;
 int batchTimeoutInSeconds = 1200;
 string[] excludeFolders = Array.Empty<string>();
@@ -89,6 +90,10 @@ for (int i = 0; i < args.Length; i++)
     {
         detached = true;
     }
+    else if (string.Equals(args[i], "-status", StringComparison.InvariantCultureIgnoreCase))
+    {
+        status = true;
+    }
     else if (string.Equals(args[i], "-ignorecerts", StringComparison.InvariantCultureIgnoreCase))
     {
         // Accept any HTTPS server certificate (insecure)
@@ -136,6 +141,24 @@ if ((filepaths == null || filepaths.Length == 0) && folderFilePairs.Count == 0 &
     System.Environment.Exit(-1);
 }
 
+if (status)
+{
+    if (detached)
+    {
+        Console.Error.WriteLine("-status reads embedded signatures and cannot be used with -detached");
+        Environment.Exit(-1);
+    }
+
+    var filesToCheck = ListFiles(includeSigned: true);
+    if (filesToCheck.Count == 0)
+    {
+        Console.Error.WriteLine("No files found to check.");
+        Environment.Exit(-3);
+    }
+    SignatureReport.Write(filesToCheck, Console.Out);
+    return;
+}
+
 if (string.IsNullOrWhiteSpace(url))
 {
     Console.WriteLine("-url must be set");
@@ -180,8 +203,7 @@ if (!string.IsNullOrWhiteSpace(token))
 try
 {
     bool failures = false;
-    failures = await ProcessFiles(filepaths, url, quickFail, ignoreFailures, folder, folderFilePairs, recursiveFolderFilePairs, detached,
-        excludeFolders);
+    failures = await ProcessFiles(url, quickFail, ignoreFailures, detached);
 
     if (failures && !ignoreFailures)
     {
@@ -228,6 +250,10 @@ void PrintHelp()
     Console.WriteLine("-ignorefailures if this is set the program will ignore all errors and override quickfail.");
     Console.WriteLine("-detached");
     Console.WriteLine("    If set, use detached signatures.");
+    Console.WriteLine("-status");
+    Console.WriteLine("    Sign nothing. Print one line of JSON per matched file: its path, its status (Signed, NotSigned,");
+    Console.WriteLine("    HashMismatch or Unsupported) and who its version information says it belongs to.");
+    Console.WriteLine("    Works offline on any OS, without -url or -token.");
     Console.WriteLine("-ignorecerts");
     Console.WriteLine("    If set, accept any HTTPS server certificate (insecure - for testing only)");
     Console.WriteLine("-timeout \"10000\"");
@@ -247,27 +273,33 @@ void PrintHelp()
 }
 
 
-async Task<bool> ProcessFiles(string[]? filepaths, string url, bool quickFail, bool ignoreFailures,
-    string folder, List<(string Folder, string[] Files)> folderFilePairs,
-    List<(string Folder, string[] Files)> recursiveFolderFilePairs, bool detached, string[]? excludeFolderNames)
+List<string> ListFiles(bool includeSigned)
 {
     var files = new List<string>();
 
     if (folderFilePairs.Count > 0)
     {
-        files.AddRange(FileHelpers.CreateFileListFromFolderFilePairs(folderFilePairs, detached));
+        files.AddRange(FileHelpers.CreateFileListFromFolderFilePairs(folderFilePairs, detached, includeSigned));
     }
 
     if (recursiveFolderFilePairs.Count > 0)
     {
-        files.AddRange(FileHelpers.CreateFileListRecursive(recursiveFolderFilePairs, detached, excludeFolderNames));
+        files.AddRange(FileHelpers.CreateFileListRecursive(recursiveFolderFilePairs, detached, excludeFolders, includeSigned));
     }
 
     // Also include any standalone -file/-folder files
     if (filepaths != null && filepaths.Length > 0)
     {
-        files.AddRange(FileHelpers.CreateFileList(filepaths, folder, detached));
+        files.AddRange(FileHelpers.CreateFileList(filepaths, folder, detached, includeSigned));
     }
+
+    return files;
+}
+
+
+async Task<bool> ProcessFiles(string url, bool quickFail, bool ignoreFailures, bool detached)
+{
+    var files = ListFiles(includeSigned: false);
 
     if (files.Count == 0)
     {

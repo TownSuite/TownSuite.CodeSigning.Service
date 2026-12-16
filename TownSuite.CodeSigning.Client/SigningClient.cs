@@ -206,7 +206,7 @@ namespace TownSuite.CodeSigning.Client
                     if (batchDetached)
                     {
                         var sigPath = file.FilePath + ".sig";
-                        await using (var sigStream = File.OpenWrite(sigPath))
+                        await using (var sigStream = File.Create(sigPath))
                         {
                             await resultStream.CopyToAsync(sigStream);
                         }
@@ -237,7 +237,8 @@ namespace TownSuite.CodeSigning.Client
                     }
                     else
                     {
-                        await using (var fileStream = File.OpenWrite(file.FilePath))
+                        // Create, not OpenWrite: a shorter download must not keep the end of the file it replaces.
+                        await using (var fileStream = File.Create(file.FilePath))
                         {
                             await resultStream.CopyToAsync(fileStream);
                         }
@@ -249,7 +250,7 @@ namespace TownSuite.CodeSigning.Client
                         }
                         else
                         {
-                            const string message = "Downloaded file is missing a digital signature.";
+                            const string message = "Downloaded file has no digital signature that matches it.";
                             failedUploads.Add((file.FilePath, message));
                             Console.WriteLine($"Verification failed for: {file.FilePath}");
                             Console.WriteLine(message);
