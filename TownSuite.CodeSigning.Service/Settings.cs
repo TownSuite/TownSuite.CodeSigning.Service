@@ -21,10 +21,9 @@
         public int HealthCheckCacheInMs { get; init; }
 
         /// <summary>
-        /// Readiness fails if the signing queue has pending jobs but the background worker has
-        /// not finished a job within this many milliseconds (i.e. the queue is not draining).
-        /// Defaults to 60000 when unset (0 or negative). Should comfortably exceed
-        /// <see cref="SigntoolTimeoutInMs"/> so normal per-job time is not flagged as a stall.
+        /// Readiness fails if the signing queue has pending jobs but none has been picked up for
+        /// this many milliseconds (i.e. the queue is not draining). Time spent signing a job does
+        /// not count. Defaults to 60000 when unset (0 or negative).
         /// </summary>
         public int HealthCheckQueueStallInMs { get; init; }
 

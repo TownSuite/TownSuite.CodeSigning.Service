@@ -63,48 +63,58 @@ namespace TownSuite.CodeSigning.Service
             return Path.Combine(Path.GetTempPath(), "townsuite", "codesigning");
         }
 
-        public static async Task<IResult> Sign(Dictionary<string, StringValues> headers, Stream body, ILogger logger, ISigner signer)
+        public static bool IsDetached(Dictionary<string, StringValues> headers) =>
+            headers.TryGetValue("X-Detached", out var value)
+            && (value == "1" || string.Equals(value, "true", StringComparison.OrdinalIgnoreCase));
+
+        public static async Task<IResult> Sign(Dictionary<string, StringValues> headers, Stream body, ILogger logger, SigningQueue queue)
         {
             headers.TryGetValue("X-BatchId", out var batchId);
             headers.TryGetValue("X-BatchReady", out var batchReady);
             headers.TryGetValue("X-FileExtension", out var fileExtension);
+            headers.TryGetValue("X-FileId", out var fileId);
             bool isBatchJob = VerifyBatchId(batchId);
 
-            string id = Guid.NewGuid().ToString();
+            // A client that names its file can send it again after a lost answer without adding a second copy.
+            string id = isBatchJob && Guid.TryParse(fileId, out var clientId) ? clientId.ToString() : Guid.NewGuid().ToString();
             string extension = GetSanitizedExtension(fileExtension);
 
             var workingFolder = new DirectoryInfo(Path.Combine(GetTempFolder(), isBatchJob ? batchId : id));
-            string workingFilePath = System.IO.Path.Combine(workingFolder.FullName, $"{id}.workingfile{extension}");
             try
             {
                 workingFolder.CreateIfNotExists();
 
-                await using (var fileStream = new FileStream(workingFilePath, FileMode.Create))
+                if (isBatchJob && SigningQueue.IsSubmitted(workingFolder, batchId))
+                {
+                    return workingFolder.GetFiles($"{id}.workingfile*").Length > 0
+                        ? Results.Ok(id)
+                        : Results.Problem(title: "Batch closed", detail: "This batch was already submitted for signing.", statusCode: 409);
+                }
+
+                // Under another name until it is complete, so a broken upload is never signed with the batch.
+                string uploadPath = System.IO.Path.Combine(workingFolder.FullName, $"{id}.{Guid.NewGuid():N}.upload");
+                await using (var fileStream = new FileStream(uploadPath, FileMode.Create))
                 {
                     if (body.CanSeek) body.Position = 0;
                     await body.CopyToAsync(fileStream);
+                    fileStream.Flush(flushToDisk: true);
                 }
 
                 if (string.IsNullOrEmpty(extension))
                 {
-                    extension = DetectContainerExtension(workingFilePath);
-                    if (!string.IsNullOrEmpty(extension))
-                    {
-                        string detectedPath = System.IO.Path.Combine(workingFolder.FullName, $"{id}.workingfile{extension}");
-                        File.Move(workingFilePath, detectedPath, overwrite: true);
-                        workingFilePath = detectedPath;
-                    }
+                    extension = DetectContainerExtension(uploadPath);
                 }
+                string workingFile = $"{id}.workingfile{extension}";
+                File.Move(uploadPath, System.IO.Path.Combine(workingFolder.FullName, workingFile), overwrite: true);
 
                 if (!isBatchJob)
                 {
                     // single file batch, only for backwards compatiblity
-                    ProcessFile(signer, logger, id, workingFolder, new[] { workingFilePath });
+                    queue.Submit(workingFolder, new SigningJob(id, IsDetached(headers), [workingFile]));
                 }
-                else if (isBatchJob && !string.IsNullOrWhiteSpace(batchReady))
+                else if (!string.IsNullOrWhiteSpace(batchReady))
                 {
-                    var files = GetBatchFiles(workingFolder);
-                    ProcessFile(signer, logger, batchId, workingFolder, files);
+                    queue.Submit(workingFolder, new SigningJob(batchId!, IsDetached(headers), GetBatchFiles(workingFolder)));
                 }
 
                 return Results.Ok(id);
@@ -129,40 +139,6 @@ namespace TownSuite.CodeSigning.Service
                 return true;
             }
             return false;
-        }
-
-        private static void ProcessFile(ISigner signer, ILogger logger, string id, DirectoryInfo workingFolder, string[] files)
-        {
-            BackgroundQueue.Instance.QueueThread(async () =>
-            {
-                try
-                {
-                    await Queuing.Semaphore.WaitAsync();
-
-                    var results = await signer.SignAsync(workingFolder.FullName, files);
-
-                    workingFolder.CreateIfNotExists();
-                    if (results.IsSigned)
-                    {
-                        await File.WriteAllTextAsync(System.IO.Path.Combine(workingFolder.FullName, $"{id}.signed"), "true");
-                    }
-                    else
-                    {
-                        await File.WriteAllTextAsync(System.IO.Path.Combine(workingFolder.FullName, $"{id}.error"), results.Message);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    workingFolder.CreateIfNotExists();
-                    await File.WriteAllTextAsync(System.IO.Path.Combine(workingFolder.FullName, $"{id}.error"), ex.Message);
-                    logger.LogError(ex, $"Failed to sign file {string.Join(",", files)}");
-                    CleanupDir(workingFolder, logger);
-                }
-                finally
-                {
-                    Queuing.Semaphore.Release();
-                }
-            });
         }
 
         private static string[] GetBatchFiles(DirectoryInfo workingFolder)
@@ -219,18 +195,6 @@ namespace TownSuite.CodeSigning.Service
                 if (System.IO.File.Exists(path)) return path;
             }
             return null;
-        }
-
-        static void CleanupDir(DirectoryInfo dir, ILogger logger)
-        {
-            try
-            {
-                dir.Delete(true);
-            }
-            catch (Exception ex)
-            {
-                logger.LogError(ex, $"failed to cleanup dir {dir}");
-            }
         }
     }
 }

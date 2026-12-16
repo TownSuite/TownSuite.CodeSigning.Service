@@ -69,17 +69,12 @@ namespace TownSuite.CodeSigning.Service
 
         private readonly Settings _settings;
         private readonly ILogger _logger;
-        private readonly BackgroundQueue _queue;
+        private readonly SigningQueue _queue;
         private readonly DateTimeOffset _processStartTimeUtc = Process.GetCurrentProcess().StartTime.ToUniversalTime();
 
         private readonly ConcurrentDictionary<string, (CertificateStatus Info, DateTimeOffset LoadedAt)> _certCache = new();
 
-        public StatusService(Settings settings, ILogger logger)
-            : this(settings, logger, BackgroundQueue.Instance)
-        {
-        }
-
-        public StatusService(Settings settings, ILogger logger, BackgroundQueue queue)
+        public StatusService(Settings settings, ILogger logger, SigningQueue queue)
         {
             _settings = settings;
             _logger = logger;

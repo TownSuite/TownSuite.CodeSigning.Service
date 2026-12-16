@@ -18,7 +18,7 @@ namespace TownSuite.CodeSigning.Tests
         public async Task Ready_IsHealthy_WhenSigningWorks()
         {
             var settings = OneTimeUnitTestSetup.SignToolSettings!;
-            var check = new SigningHealthCheck(settings, NSubstitute.Substitute.For<ILogger>());
+            var check = new SigningHealthCheck(settings, NSubstitute.Substitute.For<ILogger>(), NewQueue());
 
             await check.RefreshAsync();
             var result = await check.CheckHealthAsync(Context());
@@ -32,7 +32,7 @@ namespace TownSuite.CodeSigning.Tests
             // Probes that land during startup must not fail the container, and must not block
             // waiting for the first canary either.
             var settings = OneTimeUnitTestSetup.SignToolSettings!;
-            var check = new SigningHealthCheck(settings, NSubstitute.Substitute.For<ILogger>());
+            var check = new SigningHealthCheck(settings, NSubstitute.Substitute.For<ILogger>(), NewQueue());
 
             var result = await check.CheckHealthAsync(Context());
 
@@ -49,7 +49,7 @@ namespace TownSuite.CodeSigning.Tests
             // The regression this guards: signtool was invoked inline, so /healthz and
             // /admin/status blocked on a timestamp server round trip (up to SigntoolTimeoutInMs).
             var good = OneTimeUnitTestSetup.SignToolSettings!;
-            var check = new SigningHealthCheck(good, NSubstitute.Substitute.For<ILogger>());
+            var check = new SigningHealthCheck(good, NSubstitute.Substitute.For<ILogger>(), NewQueue());
             await check.RefreshAsync();
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -68,7 +68,7 @@ namespace TownSuite.CodeSigning.Tests
         {
             // A failing canary used to bypass the cache entirely, so every probe paid for a full
             // signtool invocation and concurrent probes serialized behind each other.
-            var check = new SigningHealthCheck(BrokenCertSettings(), NSubstitute.Substitute.For<ILogger>());
+            var check = new SigningHealthCheck(BrokenCertSettings(), NSubstitute.Substitute.For<ILogger>(), NewQueue());
             await check.RefreshAsync();
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -92,7 +92,7 @@ namespace TownSuite.CodeSigning.Tests
         {
             // Overlapping refreshes collapse instead of queueing, so a slow signtool cannot pile up.
             var settings = OneTimeUnitTestSetup.SignToolSettings!;
-            var check = new SigningHealthCheck(settings, NSubstitute.Substitute.For<ILogger>());
+            var check = new SigningHealthCheck(settings, NSubstitute.Substitute.For<ILogger>(), NewQueue());
 
             await Task.WhenAll(Enumerable.Range(0, 5).Select(_ => check.RefreshAsync()));
 
@@ -119,21 +119,15 @@ namespace TownSuite.CodeSigning.Tests
         [Test]
         public async Task Ready_IsUnhealthy_WhenSigningQueueIsNotDraining()
         {
-            // A blocked worker with jobs still queued behind it simulates a wedged signing queue.
-            var queue = new BackgroundQueue();
-            using var gate = new ManualResetEventSlim(false);
-            queue.QueueThread(() => gate.Wait());   // in-flight, blocks the worker
-            queue.QueueThread(() => { });           // stays queued -> QueueDepth > 0
-            queue.QueueThread(() => { });
+            // A queue that was never started has a job waiting and no worker to take it.
+            var folder = Directory.CreateTempSubdirectory();
+            using var queue = NewQueue();
+            queue.Submit(folder, new SigningJob("waiting", false, []));
+            folder.Delete(true);
+            var check = new SigningHealthCheck(WithStallWindow(50), NSubstitute.Substitute.For<ILogger>(), queue);
 
-            var settings = WithStallWindow(50);
-            var check = new SigningHealthCheck(settings, NSubstitute.Substitute.For<ILogger>(), queue);
-
-            // Wait past the stall window while the worker is blocked and jobs remain queued.
             await Task.Delay(250);
-
             var result = await check.CheckHealthAsync(Context());
-            gate.Set(); // release the worker so the queue drains and its thread exits
 
             Assert.Multiple(() =>
             {
@@ -141,6 +135,9 @@ namespace TownSuite.CodeSigning.Tests
                 Assert.That(result.Description, Does.Contain("not draining"));
             });
         }
+
+        private static SigningQueue NewQueue() => new(OneTimeUnitTestSetup.SignToolSettings!,
+            NSubstitute.Substitute.For<ILogger>(), _ => NSubstitute.Substitute.For<ISigner>());
 
         // Points signtool at a certificate file that does not exist so signing fails the
         // same way a missing private key would ("No private key is available.").
@@ -188,7 +185,7 @@ namespace TownSuite.CodeSigning.Tests
             // limited or down timestamp authority stalled signtool past its timeout and failed
             // readiness for a service whose signing was fine.
             var check = new SigningHealthCheck(UnreachableTimestampSettings(),
-                NSubstitute.Substitute.For<ILogger>());
+                NSubstitute.Substitute.For<ILogger>(), NewQueue());
 
             await check.RefreshAsync();
             var result = await check.CheckHealthAsync(Context());
@@ -213,7 +210,7 @@ namespace TownSuite.CodeSigning.Tests
                 HealthCheckQueueStallInMs = good.HealthCheckQueueStallInMs,
                 OpenSSL = good.OpenSSL
             };
-            var check = new SigningHealthCheck(settings, NSubstitute.Substitute.For<ILogger>());
+            var check = new SigningHealthCheck(settings, NSubstitute.Substitute.For<ILogger>(), NewQueue());
 
             await check.RefreshAsync();
             var result = await check.CheckHealthAsync(Context());
@@ -227,7 +224,7 @@ namespace TownSuite.CodeSigning.Tests
             // One bad run is not evidence the service is broken. Degraded returns HTTP 200, so the
             // instance stays in rotation instead of being pulled over a single blip.
             var check = new SigningHealthCheck(BrokenCertSettings(failureThreshold: 3),
-                NSubstitute.Substitute.For<ILogger>());
+                NSubstitute.Substitute.For<ILogger>(), NewQueue());
 
             await check.RefreshAsync();
             var result = await check.CheckHealthAsync(Context());
@@ -243,7 +240,7 @@ namespace TownSuite.CodeSigning.Tests
         public async Task Ready_IsUnhealthy_OnceFailuresReachTheThreshold()
         {
             var check = new SigningHealthCheck(BrokenCertSettings(failureThreshold: 3),
-                NSubstitute.Substitute.For<ILogger>());
+                NSubstitute.Substitute.For<ILogger>(), NewQueue());
 
             await check.RefreshAsync();
             await check.RefreshAsync();
@@ -279,7 +276,7 @@ namespace TownSuite.CodeSigning.Tests
                 HealthCheckFailureThreshold = 3,
                 OpenSSL = good.OpenSSL
             };
-            var check = new SigningHealthCheck(settings, NSubstitute.Substitute.For<ILogger>());
+            var check = new SigningHealthCheck(settings, NSubstitute.Substitute.For<ILogger>(), NewQueue());
 
             try
             {
@@ -309,7 +306,7 @@ namespace TownSuite.CodeSigning.Tests
         [Test]
         public async Task Ready_IsUnhealthy_WhenPrivateKeyIsMissing()
         {
-            var check = new SigningHealthCheck(BrokenCertSettings(), NSubstitute.Substitute.For<ILogger>());
+            var check = new SigningHealthCheck(BrokenCertSettings(), NSubstitute.Substitute.For<ILogger>(), NewQueue());
 
             await check.RefreshAsync();
             var result = await check.CheckHealthAsync(Context());

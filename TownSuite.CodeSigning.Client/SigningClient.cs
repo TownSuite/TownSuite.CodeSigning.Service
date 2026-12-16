@@ -15,10 +15,21 @@ namespace TownSuite.CodeSigning.Client
         private readonly string _url;
         private readonly SemaphoreSlim semaphore = new SemaphoreSlim(4, 4);
         private string batchId;
-        public SigningClient(HttpClient client, string baseUrl)
+
+        private const int UploadAttempts = 5;
+
+        // How long to wait for the service to come back, for example while it restarts.
+        private readonly TimeSpan _outageLimit;
+        private readonly TimeSpan _retryDelay;
+        private readonly object _lock = new();
+        private DateTime? _unavailableSince;
+
+        public SigningClient(HttpClient client, string baseUrl, TimeSpan? outageLimit = null, TimeSpan? retryDelay = null)
         {
             _client = client;
             _url = baseUrl;
+            _outageLimit = outageLimit ?? TimeSpan.FromMinutes(5);
+            _retryDelay = retryDelay ?? TimeSpan.FromSeconds(5);
         }
 
         private List<(string Id, string FilePath)> TrackedFiles = new();
@@ -50,10 +61,9 @@ namespace TownSuite.CodeSigning.Client
                 bool failures = false;
                 try
                 {
-                    var isHealthy = await HealthCheck();
-                    if (!isHealthy)
+                    if (!await WaitForService())
                     {
-                        failedUploads.Add((filepath, "health check failed"));
+                        lock (_lock) failedUploads.Add((filepath, "health check failed"));
                         continue;
                     }
 
@@ -62,26 +72,16 @@ namespace TownSuite.CodeSigning.Client
                     if (lastFile == filepath)
                     {
                         await Task.WhenAll(tasks);
-                        var request = new HttpRequestMessage(HttpMethod.Post, url);
-                        request.Headers.Add("X-BatchId", batchId);
-                        request.Headers.Add("X-BatchReady", "true");
-                        if (detached) request.Headers.Add("X-Detached", "true");
-                        await SendRequest(quickFail, ignoreFailures, failedUploads, filepath, request);
+                        await SendRequest(quickFail, ignoreFailures, failedUploads, filepath, url, batchReady: true);
                     }
                     else if (firstFile == filepath)
                     {
-                        var request = new HttpRequestMessage(HttpMethod.Post, url);
-                        request.Headers.Add("X-BatchId", batchId);
-                        if (detached) request.Headers.Add("X-Detached", "true");
-                        await SendRequest(quickFail, ignoreFailures, failedUploads, filepath, request);
+                        await SendRequest(quickFail, ignoreFailures, failedUploads, filepath, url, batchReady: false);
                     }
                     else if (lastFile != filepath)
                     {
-                        var request = new HttpRequestMessage(HttpMethod.Post, url);
-                        request.Headers.Add("X-BatchId", batchId);
-                        if (detached) request.Headers.Add("X-Detached", "true");
                         // if this is not the first or last file, we can send it in parallel
-                        tasks.Add(SendRequest(quickFail, ignoreFailures, failedUploads, filepath, request));
+                        tasks.Add(SendRequest(quickFail, ignoreFailures, failedUploads, filepath, url, batchReady: false));
                     }
 
                 }
@@ -105,39 +105,110 @@ namespace TownSuite.CodeSigning.Client
             }
         }
 
-        private async Task SendRequest(bool quickFail, bool ignoreFailures, List<(string FailedFile, string Message)> failedUploads, string filepath, HttpRequestMessage request)
+        private async Task SendRequest(bool quickFail, bool ignoreFailures, List<(string FailedFile, string Message)> failedUploads,
+            string filepath, string url, bool batchReady)
         {
+            await semaphore.WaitAsync();
             try
             {
-                await semaphore.WaitAsync();
-                AddFileExtensionHeader(request, filepath);
-                using var fs = File.OpenRead(filepath);
-                request.Content = new StreamContent(fs);
-                Console.WriteLine($"Uploading file: {filepath}");
-                var response = await _client.SendAsync(request);
-                fs.Close();
-                if (response.IsSuccessStatusCode)
-                {
-                    string id = await response.Content.ReadAsStringAsync();
-                    TrackedFiles.Add((id.Replace("\"", ""), filepath));
-                }
-                else
-                {
-                    var failedOutput = await response.Content.ReadAsStringAsync();
-                    failedUploads.Add((filepath, failedOutput));
+                // Naming the file lets the service recognize it when an upload is sent again after a lost answer.
+                string fileId = Guid.NewGuid().ToString();
+                string failedOutput = "The signing service could not be reached.";
 
-                    if (quickFail && !ignoreFailures)
+                for (int attempt = 1; attempt <= UploadAttempts; attempt++)
+                {
+                    Console.WriteLine($"Uploading file: {filepath}");
+                    using var response = await TrySend(() =>
                     {
-                        Console.WriteLine("Quick fail");
-                        Console.WriteLine($"Failed to sign file: {filepath}");
-                        Console.WriteLine(failedOutput);
-                        Environment.Exit(-1);
+                        var request = new HttpRequestMessage(HttpMethod.Post, url);
+                        request.Headers.Add("X-BatchId", batchId);
+                        request.Headers.Add("X-FileId", fileId);
+                        if (batchReady) request.Headers.Add("X-BatchReady", "true");
+                        if (batchDetached) request.Headers.Add("X-Detached", "true");
+                        AddFileExtensionHeader(request, filepath);
+                        request.Content = new StreamContent(File.OpenRead(filepath));
+                        return request;
+                    });
+
+                    if (response is null)
+                    {
+                        if (await WaitForService()) continue;
+                        break;
                     }
+
+                    string body = await response.Content.ReadAsStringAsync();
+                    if (response.IsSuccessStatusCode)
+                    {
+                        lock (_lock) TrackedFiles.Add((body.Replace("\"", ""), filepath));
+                        return;
+                    }
+                    failedOutput = body;
+                    break;
+                }
+
+                lock (_lock) failedUploads.Add((filepath, failedOutput));
+                if (quickFail && !ignoreFailures)
+                {
+                    Console.WriteLine("Quick fail");
+                    Console.WriteLine($"Failed to sign file: {filepath}");
+                    Console.WriteLine(failedOutput);
+                    Environment.Exit(-1);
                 }
             }
             finally
             {
                 semaphore.Release();
+            }
+        }
+
+        /// <summary>
+        /// Returns null when the service did not answer: it is down, restarting, or too slow. The
+        /// response is read in full here, so a connection lost halfway also counts.
+        /// </summary>
+        private async Task<HttpResponseMessage?> TrySend(Func<HttpRequestMessage> createRequest)
+        {
+            using var request = createRequest();
+            try
+            {
+                var response = await _client.SendAsync(request);
+                if (response.StatusCode is not (HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable
+                    or HttpStatusCode.GatewayTimeout))
+                {
+                    return response;
+                }
+                Console.WriteLine($"The signing service is not available: {(int)response.StatusCode}");
+                response.Dispose();
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+            {
+                Console.WriteLine($"The signing service did not answer: {ex.Message}");
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Waits for a service that is down, up to the outage limit counted from when it was first
+        /// seen down, so many files share one wait.
+        /// </summary>
+        private async Task<bool> WaitForService()
+        {
+            while (true)
+            {
+                bool healthy = await HealthCheck();
+                lock (_lock)
+                {
+                    if (healthy)
+                    {
+                        _unavailableSince = null;
+                        return true;
+                    }
+                    _unavailableSince ??= DateTime.UtcNow;
+                    if (DateTime.UtcNow - _unavailableSince >= _outageLimit)
+                    {
+                        return false;
+                    }
+                }
+                await Task.Delay(_retryDelay);
             }
         }
 
@@ -195,11 +266,18 @@ namespace TownSuite.CodeSigning.Client
                     Console.WriteLine($"Polling download for file {file.FilePath}");
                 }
 
-                var request = new HttpRequestMessage(HttpMethod.Get, pollUrl);
-                request.Headers.Add("X-BatchId", batchId);
-                if (batchDetached) request.Headers.Add("X-Detached", "true");
-
-                var response = await _client.SendAsync(request);
+                using var response = await TrySend(() =>
+                {
+                    var request = new HttpRequestMessage(HttpMethod.Get, pollUrl);
+                    request.Headers.Add("X-BatchId", batchId);
+                    if (batchDetached) request.Headers.Add("X-Detached", "true");
+                    return request;
+                });
+                if (response is null)
+                {
+                    // The service keeps its jobs over a restart, so ask again later instead of failing the batch.
+                    break;
+                }
                 if (response.IsSuccessStatusCode)
                 {
                     await using var resultStream = await response.Content.ReadAsStreamAsync();

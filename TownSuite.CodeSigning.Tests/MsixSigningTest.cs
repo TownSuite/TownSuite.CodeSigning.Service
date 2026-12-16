@@ -193,8 +193,12 @@ namespace TownSuite.CodeSigning.Tests
 
             var signer = new Signer(BuildSignToolSettings(), NSubstitute.Substitute.For<ILogger<Signer>>());
 
+            using var queue = new SigningQueue(BuildSignToolSettings(), NSubstitute.Substitute.For<ILogger>(), _ => signer,
+                OneTimeUnitTestSetup.NoWorkFolder);
+            await queue.StartAsync(CancellationToken.None);
+
             await using var body = File.OpenRead(_msix);
-            var uploadResult = await BatchedSigning.Sign(headers, body, NSubstitute.Substitute.For<ILogger>(), signer);
+            var uploadResult = await BatchedSigning.Sign(headers, body, NSubstitute.Substitute.For<ILogger>(), queue);
             var ok = uploadResult as Microsoft.AspNetCore.Http.HttpResults.Ok<string>;
             Assert.That(ok, Is.Not.Null, "upload should be accepted");
 

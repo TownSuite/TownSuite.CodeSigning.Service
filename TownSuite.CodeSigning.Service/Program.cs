@@ -14,6 +14,14 @@ builder.Services.AddHealthChecks()
     // Readiness: verifies code signing actually works by signing a canary file.
     .AddCheck<SigningHealthCheck>("signing", tags: new[] { "ready" });
 builder.Services.AddSingleton<Settings>(s => builder.Configuration.GetSection("Settings").Get<Settings>());
+builder.Services.AddSingleton<SigningQueue>(s =>
+{
+    var settings = s.GetRequiredService<Settings>();
+    var logger = s.GetRequiredService<ILogger>();
+    return new SigningQueue(settings, logger,
+        detached => detached ? new SignerDetached(settings, logger) : new Signer(settings, logger));
+});
+builder.Services.AddHostedService(s => s.GetRequiredService<SigningQueue>());
 builder.Services.AddSingleton<StatusService>();
 builder.WebHost.UseKestrel(o =>
 {
@@ -94,8 +102,16 @@ app.MapPost("/sign", async (HttpRequest request, Settings settings, ILogger logg
         }
 
         var signer = new Signer(settings, logger);
+        (bool IsSigned, string Message) results;
         await Queuing.Semaphore.WaitAsync();
-        var results = await signer.SignAsync(workingFilePath.Directory.FullName, [workingFilePath.FullName]);
+        try
+        {
+            results = await signer.SignAsync(workingFilePath.Directory.FullName, [workingFilePath.FullName]);
+        }
+        finally
+        {
+            Queuing.Semaphore.Release();
+        }
 
         if (results.IsSigned)
         {
@@ -112,34 +128,19 @@ app.MapPost("/sign", async (HttpRequest request, Settings settings, ILogger logg
     }
     finally
     {
-        Queuing.Semaphore.Release();
         Cleanup(workingFilePath, logger);
     }
 });
-app.MapPost("/sign/batch", async (HttpRequest request, Settings settings, ILogger logger) =>
-{
-    var headers = request.Headers.ToDictionary();
-    ISigner signer = GetSigner(request, settings, logger,  headers);
-    return await BatchedSigning.Sign(headers, request.Body, logger, signer);
-});
+app.MapPost("/sign/batch", async (HttpRequest request, SigningQueue queue, ILogger logger) =>
+    await BatchedSigning.Sign(request.Headers.ToDictionary(), request.Body, logger, queue));
 
 app.MapGet("/sign/batch", async (HttpRequest request, Settings settings, ILogger logger, string id) =>
 {
     var headers = request.Headers.ToDictionary();
-    ISigner signer = GetSigner(request, settings, logger, headers);
+    ISigner signer = BatchedSigning.IsDetached(headers) ? new SignerDetached(settings, logger) : new Signer(settings, logger);
 
     return await BatchedSigning.Get(headers, id, signer);
 });
-
-static ISigner GetSigner(HttpRequest request, Settings settings, ILogger logger, Dictionary<string, Microsoft.Extensions.Primitives.StringValues> headers)
-{
-    ISigner signer = new Signer(settings, logger);
-    if (IsDetachedRequest(headers))
-    {
-        signer = new SignerDetached(settings, logger);
-    }
-    return signer;
-}
 
 // /healthz runs every check (backwards compatible). /health/live is liveness only,
 // /health/ready fails when code signing is failing.
@@ -161,15 +162,6 @@ app.MapGet("/admin/status", async (StatusService status, HealthCheckService heal
 
 app.Run();
 
-static bool IsDetachedRequest(Dictionary<string, Microsoft.Extensions.Primitives.StringValues> headers)
-{
-    if (headers.TryGetValue("X-Detached", out var val))
-    {
-        return string.Equals(val, "1") || string.Equals(val, "true", StringComparison.OrdinalIgnoreCase);
-    }
-    return false;
-}
-
 static void Cleanup(FileInfo workingFilePath, ILogger logger)
 {
     try
@@ -182,23 +174,25 @@ static void Cleanup(FileInfo workingFilePath, ILogger logger)
     }
 }
 
+// Job folders stay: SigningQueue picks up what the last run left unfinished, and clients may still
+// want the finished results. Loose files are from the obsolete /sign, whose callers are gone.
 static void InitializeWorkingFolder(string workingfolder, ILogger logger)
 {
+    var folder = Directory.CreateDirectory(workingfolder);
     try
     {
-        if (Directory.Exists(workingfolder))
+        foreach (var file in folder.GetFiles())
         {
-            Directory.Delete(workingfolder, true);
+            file.Delete();
+        }
+        if (Directory.Exists(SigningHealthCheck.CanaryFolderPath))
+        {
+            Directory.Delete(SigningHealthCheck.CanaryFolderPath, true);
         }
     }
     catch (Exception ex)
     {
-        logger.LogError(ex, "InitializeWorkingFolder failed to delete the old working folder");
-    }
-
-    if (!Directory.Exists(workingfolder))
-    {
-        Directory.CreateDirectory(workingfolder);
+        logger.LogError(ex, "InitializeWorkingFolder failed to delete old files");
     }
 }
 
