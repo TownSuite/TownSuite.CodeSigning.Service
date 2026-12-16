@@ -11,13 +11,19 @@ namespace TownSuite.CodeSigning.Service
             while (!stoppingToken.IsCancellationRequested)
             {
                 CleanupOldFolders();
-                await Task.Delay(TimeSpan.FromMinutes(10));
+                await Task.Delay(TimeSpan.FromMinutes(10), stoppingToken);
             }
         }
 
+        /// <summary>
+        /// A job folder goes one hour after it last changed, so results stay an hour after signing
+        /// however long the job waited. A job that still has to be signed is never removed.
+        /// </summary>
+        public static bool IsExpired(DirectoryInfo folder, DateTime now) =>
+            now - folder.LastWriteTime > TimeSpan.FromHours(1) && !SigningQueue.HasUnfinishedJob(folder);
+
         static void CleanupOldFolders()
         {
-            // if a working folder is more than 1 hour old delete it
             var baseFolder = new DirectoryInfo(BatchedSigning.GetTempFolder());
             var folders = baseFolder.GetDirectories();
             DateTime currentTime = DateTime.Now;
@@ -34,18 +40,16 @@ namespace TownSuite.CodeSigning.Service
                     continue;
                 }
 
-                TimeSpan age = currentTime - folder.CreationTime;
-                if (age.TotalHours > 1)
+                try
                 {
-                    try
+                    if (IsExpired(folder, currentTime))
                     {
                         folder.Delete(true);
                     }
-                    catch (Exception)
-                    {
-                        Console.Error.WriteLine($"Failed to delete folder {folder.FullName} and will try again later");
-                    }
-
+                }
+                catch (Exception)
+                {
+                    Console.Error.WriteLine($"Failed to delete folder {folder.FullName} and will try again later");
                 }
             }
 

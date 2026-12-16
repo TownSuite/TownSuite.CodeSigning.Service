@@ -6,15 +6,8 @@ namespace TownSuite.CodeSigning.Tests
     [TestFixture]
     public class StatusServiceTest
     {
-        private static async Task WaitUntil(Func<bool> condition, int timeoutMs = 5000)
-        {
-            var waited = 0;
-            while (!condition() && waited < timeoutMs)
-            {
-                await Task.Delay(25);
-                waited += 25;
-            }
-        }
+        private static SigningQueue NewQueue() => new(OneTimeUnitTestSetup.SignToolSettings!,
+            NSubstitute.Substitute.For<ILogger>(), _ => NSubstitute.Substitute.For<ISigner>());
 
         private static Settings WithCertPaths(string? certificatePath = null, string? certificatePassword = null,
             string? openSslSignerCertPath = null, int certificateWarningDays = 0)
@@ -45,15 +38,12 @@ namespace TownSuite.CodeSigning.Tests
         }
 
         [Test]
-        public async Task Queue_CountersAreReflected_AndHealthIsNullWithoutHealthService()
+        public async Task Queue_IsReflected_AndHealthIsNullWithoutHealthService()
         {
-            var queue = new BackgroundQueue();
-            queue.QueueThread(() => { });
-            queue.QueueThread(() => { });
-            queue.QueueThread(() => { });
-            queue.QueueThread(() => throw new InvalidOperationException("boom"));
-
-            await WaitUntil(() => queue.CompletedCount >= 3 && queue.FailedCount >= 1);
+            using var queue = NewQueue();
+            var folder = Directory.CreateTempSubdirectory();
+            queue.Submit(folder, new SigningJob("waiting", false, []));
+            folder.Delete(true);
 
             var settings = WithCertPaths();
             var status = new StatusService(settings, NSubstitute.Substitute.For<ILogger>(), queue);
@@ -62,9 +52,9 @@ namespace TownSuite.CodeSigning.Tests
 
             Assert.Multiple(() =>
             {
-                Assert.That(result.Queue.Completed, Is.EqualTo(3));
-                Assert.That(result.Queue.Failed, Is.EqualTo(1));
-                Assert.That(result.Queue.Depth, Is.EqualTo(0));
+                Assert.That(result.Queue.Depth, Is.EqualTo(1));
+                Assert.That(result.Queue.InFlight, Is.EqualTo(0));
+                Assert.That(result.Queue.WorkerRunning, Is.False);
                 Assert.That(result.Queue.LastActivityUtc, Is.Not.Null);
                 Assert.That(result.Health, Is.Null);
                 Assert.That(result.Certificates, Is.Empty);
@@ -76,7 +66,7 @@ namespace TownSuite.CodeSigning.Tests
         {
             var settings = WithCertPaths(certificatePath: OneTimeUnitTestSetup.certPath,
                 certificatePassword: OneTimeUnitTestSetup.password);
-            var status = new StatusService(settings, NSubstitute.Substitute.For<ILogger>(), new BackgroundQueue());
+            var status = new StatusService(settings, NSubstitute.Substitute.For<ILogger>(), NewQueue());
 
             var result = await status.GetStatusAsync(null, CancellationToken.None);
 
@@ -97,7 +87,7 @@ namespace TownSuite.CodeSigning.Tests
         public async Task Certificate_ParsedFromPem_ForOpenSslSignerCert()
         {
             var settings = WithCertPaths(openSslSignerCertPath: "testcert.crt");
-            var status = new StatusService(settings, NSubstitute.Substitute.For<ILogger>(), new BackgroundQueue());
+            var status = new StatusService(settings, NSubstitute.Substitute.For<ILogger>(), NewQueue());
 
             var result = await status.GetStatusAsync(null, CancellationToken.None);
 
@@ -116,7 +106,7 @@ namespace TownSuite.CodeSigning.Tests
         public async Task Certificate_Unset_ProducesEmptyList()
         {
             var settings = WithCertPaths();
-            var status = new StatusService(settings, NSubstitute.Substitute.For<ILogger>(), new BackgroundQueue());
+            var status = new StatusService(settings, NSubstitute.Substitute.For<ILogger>(), NewQueue());
 
             var result = await status.GetStatusAsync(null, CancellationToken.None);
 
@@ -127,7 +117,7 @@ namespace TownSuite.CodeSigning.Tests
         public async Task Certificate_MissingFile_ReportsErrorState_AndDoesNotThrow()
         {
             var settings = WithCertPaths(certificatePath: "does-not-exist.pfx", certificatePassword: "password");
-            var status = new StatusService(settings, NSubstitute.Substitute.For<ILogger>(), new BackgroundQueue());
+            var status = new StatusService(settings, NSubstitute.Substitute.For<ILogger>(), NewQueue());
 
             var result = await status.GetStatusAsync(null, CancellationToken.None);
 
@@ -143,7 +133,7 @@ namespace TownSuite.CodeSigning.Tests
         public async Task Certificate_WrongPassword_ReportsErrorState()
         {
             var settings = WithCertPaths(certificatePath: OneTimeUnitTestSetup.certPath, certificatePassword: "wrong-password");
-            var status = new StatusService(settings, NSubstitute.Substitute.For<ILogger>(), new BackgroundQueue());
+            var status = new StatusService(settings, NSubstitute.Substitute.For<ILogger>(), NewQueue());
 
             var result = await status.GetStatusAsync(null, CancellationToken.None);
 
@@ -169,7 +159,7 @@ namespace TownSuite.CodeSigning.Tests
         {
             // Queuing.SetSemaphore is called once by OneTimeUnitTestSetup for the whole assembly.
             var settings = WithCertPaths();
-            var status = new StatusService(settings, NSubstitute.Substitute.For<ILogger>(), new BackgroundQueue());
+            var status = new StatusService(settings, NSubstitute.Substitute.For<ILogger>(), NewQueue());
 
             var result = await status.GetStatusAsync(null, CancellationToken.None);
 

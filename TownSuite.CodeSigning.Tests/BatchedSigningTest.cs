@@ -31,12 +31,15 @@ namespace TownSuite.CodeSigning.Tests
             var results = new List<Microsoft.AspNetCore.Http.HttpResults.Ok<string>>();
             var settings = OneTimeUnitTestSetup.SignToolSettings;
 
+            using var queue = new SigningQueue(settings, NSubstitute.Substitute.For<ILogger>(),
+                _ => new Signer(settings, NSubstitute.Substitute.For<ILogger>()), OneTimeUnitTestSetup.NoWorkFolder);
+            await queue.StartAsync(CancellationToken.None);
+
             foreach (var filepath in srcFiles)
             {
                 File.Copy("test.dll", Path.Combine(AppContext.BaseDirectory, filepath), true);
                 using var fs = new FileStream(srcAssemblyPath, FileMode.Open, FileAccess.Read);
-                var signer = new Signer(settings, NSubstitute.Substitute.For<ILogger<Signer>>());
-                var ur = await BatchedSigning.Sign(new Dictionary<string, Microsoft.Extensions.Primitives.StringValues>(), fs, NSubstitute.Substitute.For<ILogger>(), signer);
+                var ur = await BatchedSigning.Sign(new Dictionary<string, Microsoft.Extensions.Primitives.StringValues>(), fs, NSubstitute.Substitute.For<ILogger>(), queue);
                 var uploadResult = ur as Microsoft.AspNetCore.Http.HttpResults.Ok<string>;
                 results.Add(uploadResult);
                 string id = uploadResult?.Value?.Replace("\"", "");

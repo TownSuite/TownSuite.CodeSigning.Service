@@ -17,9 +17,17 @@ namespace TownSuite.CodeSigning.Tests
             ?? "signtool.exe";
         public static Settings? SignToolSettings { get; private set; }
 
+        /// <summary>For a queue that must not pick up jobs other tests left unfinished.</summary>
+        public const string NoWorkFolder = "does-not-exist";
+
+        private static readonly DirectoryInfo WorkFolder = Directory.CreateTempSubdirectory("codesigning-tests-");
+
         [OneTimeSetUp]
         public void Setup()
         {
+            // The queue picks up jobs it finds, so stay away from the folder of a service on this machine.
+            Environment.SetEnvironmentVariable("TOWNSUITE_CODESIGNING_TEMP", WorkFolder.FullName);
+
             Certs.CreateTestCert(certPath, password);
             Certs.ConvertPfxToPrivatePublicPem(certPath, password, out string privateKeyPem, out string publicCertPem);
             System.IO.File.WriteAllText("testcert.key", privateKeyPem);
@@ -51,6 +59,7 @@ namespace TownSuite.CodeSigning.Tests
         public void Teardown()
         {
             System.IO.File.Delete(certPath);
+            WorkFolder.Delete(true);
         }
     }
 }

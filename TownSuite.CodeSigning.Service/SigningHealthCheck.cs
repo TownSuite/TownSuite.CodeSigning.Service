@@ -26,10 +26,10 @@ namespace TownSuite.CodeSigning.Service
     ///    <see cref="Settings.HealthCheckFailureThreshold"/> times in a row before the canary
     ///    reports Unhealthy, so one blip degrades rather than pulling the instance from rotation.
     ///
-    /// 2. A queue-drain check: batch signing runs asynchronously on <see cref="BackgroundQueue"/>,
-    ///    so signtool passing the canary does not prove queued jobs are being processed. If the
-    ///    queue has pending jobs but the worker has not completed one within the configured stall
-    ///    window, the service is reported unhealthy. This signal is cheap and evaluated live.
+    /// 2. A queue-drain check: batch signing runs asynchronously on <see cref="SigningQueue"/>,
+    ///    so signtool passing the canary does not prove queued jobs are being processed. If jobs
+    ///    are waiting and none has been signed within the configured stall window, the service is
+    ///    reported unhealthy. A long job is not a stall: the signer times out on its own. This signal is cheap and evaluated live.
     /// </summary>
     public class SigningHealthCheck : IHealthCheck
     {
@@ -56,7 +56,7 @@ namespace TownSuite.CodeSigning.Service
 
         private readonly Settings _settings;
         private readonly ILogger _logger;
-        private readonly BackgroundQueue _queue;
+        private readonly SigningQueue _queue;
 
         // Resolved once: the regex strip in SignToolArguments should not run on every refresh.
         private readonly string _canarySignToolOptions;
@@ -72,12 +72,7 @@ namespace TownSuite.CodeSigning.Service
 
         private sealed record CanarySnapshot(HealthCheckResult Result, DateTimeOffset CompletedAt);
 
-        public SigningHealthCheck(Settings settings, ILogger logger)
-            : this(settings, logger, BackgroundQueue.Instance)
-        {
-        }
-
-        public SigningHealthCheck(Settings settings, ILogger logger, BackgroundQueue queue)
+        public SigningHealthCheck(Settings settings, ILogger logger, SigningQueue queue)
         {
             _settings = settings;
             _logger = logger;
@@ -216,14 +211,14 @@ namespace TownSuite.CodeSigning.Service
             }
 
             var lastActivity = queue.LastActivityUtc;
-            if (lastActivity.HasValue)
+            if (lastActivity.HasValue && queue.InFlight == 0)
             {
                 var idle = DateTimeOffset.UtcNow - lastActivity.Value;
                 if (idle > QueueStallWindow)
                 {
                     var message =
-                        $"Signing queue is not draining: {depth} job(s) pending, {queue.InFlight} in flight, " +
-                        $"no job completed for {idle.TotalSeconds:n0}s (stall window {QueueStallWindow.TotalSeconds:n0}s).";
+                        $"Signing queue is not draining: {depth} job(s) pending, none in flight, " +
+                        $"no activity for {idle.TotalSeconds:n0}s (stall window {QueueStallWindow.TotalSeconds:n0}s).";
                     _logger.LogError(message);
                     return HealthCheckResult.Unhealthy(message);
                 }

@@ -10,10 +10,18 @@ namespace TownSuite.CodeSigning.Tests
     public class BatchedSigningExtensionTest
     {
         private readonly List<string> _foldersToClean = new();
+        private readonly List<SigningQueue> _queues = new();
 
         [TearDown]
-        public void TearDown()
+        public async Task TearDown()
         {
+            foreach (var queue in _queues)
+            {
+                await queue.StopAsync(CancellationToken.None);
+                queue.Dispose();
+            }
+            _queues.Clear();
+
             foreach (var folder in _foldersToClean)
             {
                 try
@@ -72,9 +80,14 @@ namespace TownSuite.CodeSigning.Tests
             string batchId = Guid.NewGuid().ToString();
             _foldersToClean.Add(Path.Combine(BatchedSigning.GetTempFolder(), batchId));
 
+            var queue = new SigningQueue(OneTimeUnitTestSetup.SignToolSettings!, NSubstitute.Substitute.For<ILogger>(), _ => signer,
+                OneTimeUnitTestSetup.NoWorkFolder);
+            await queue.StartAsync(CancellationToken.None);
+            _queues.Add(queue);
+
             using var body = new MemoryStream(content ?? new byte[] { 1, 2, 3, 4 });
             var result = await BatchedSigning.Sign(Headers(batchId, extension, ready: true), body,
-                NSubstitute.Substitute.For<ILogger>(), signer);
+                NSubstitute.Substitute.For<ILogger>(), queue);
 
             var ok = result as Microsoft.AspNetCore.Http.HttpResults.Ok<string>;
             Assert.That(ok, Is.Not.Null);
