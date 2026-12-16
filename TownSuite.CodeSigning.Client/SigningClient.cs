@@ -187,10 +187,10 @@ namespace TownSuite.CodeSigning.Client
         }
 
         /// <summary>
-        /// Waits for a service that is down, up to the outage limit counted from when it was first
+        /// Waits for a service that is down or unhealthy, up to the outage limit counted from when it was first
         /// seen down, so many files share one wait.
         /// </summary>
-        private async Task<bool> WaitForService()
+        public async Task<bool> WaitForService()
         {
             while (true)
             {
@@ -202,7 +202,11 @@ namespace TownSuite.CodeSigning.Client
                         _unavailableSince = null;
                         return true;
                     }
-                    _unavailableSince ??= DateTime.UtcNow;
+                    if (_unavailableSince is null)
+                    {
+                        _unavailableSince = DateTime.UtcNow;
+                        Console.WriteLine($"Waiting up to {_outageLimit.TotalMinutes:0.#} minutes for the signing service.");
+                    }
                     if (DateTime.UtcNow - _unavailableSince >= _outageLimit)
                     {
                         return false;

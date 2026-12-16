@@ -157,7 +157,7 @@ Batch signing jobs survive a restart of the service, including a crash. Each job
 
 - **The working folder has to survive too.** The default is `townsuite/codesigning` in the system temp folder. Set the `TOWNSUITE_CODESIGNING_TEMP` environment variable to a permanent folder when the temp folder is emptied on a restart, such as a container without a volume, systemd's `PrivateTmp`, or a Linux `/tmp` after a reboot.
 - **Only one service can use a working folder.** Two would sign each other's jobs.
-- **The client waits** up to five minutes for a service that stops answering, and keeps polling until `-batchtimeout`. Older clients still fail when the service goes away.
+- **The client waits** up to five minutes for a service that does not answer or is unhealthy, also before the first upload, and keeps polling until `-batchtimeout`. Older clients still fail when the service goes away.
 - **Space:** a job needs twice the size of its files while it is being signed. Results are removed once downloaded, or an hour after signing.
 
 The obsolete `/sign` endpoint signs during the request, so a restart still fails it.

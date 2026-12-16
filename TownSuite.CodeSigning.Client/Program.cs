@@ -324,7 +324,7 @@ async Task<bool> ProcessFiles(string url, bool quickFail, bool ignoreFailures, b
 
     var signer = new SigningClient(client, url);
 
-    bool signingServiceIsOnline = await signer.HealthCheck();
+    bool signingServiceIsOnline = await signer.WaitForService();
     if (!signingServiceIsOnline)
     {
         Console.WriteLine("Signing service is not available.");
