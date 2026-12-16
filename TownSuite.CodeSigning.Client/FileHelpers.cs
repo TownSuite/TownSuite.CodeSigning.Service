@@ -1,6 +1,7 @@
 ﻿using System.Security.Cryptography;
 using System.Security.Cryptography.Pkcs;
 using System.Security.Cryptography.X509Certificates;
+using TownSuite.CodeSigning.Client;
 
 public static class FileHelpers
 {
@@ -17,7 +18,7 @@ public static class FileHelpers
 
         if (!isDetached)
         {
-            var ext = Path.GetExtension(file);
+            var ext = Path.GetExtension(file).ToLowerInvariant();
             if (ext != ".exe" && ext != ".dll" && ext != ".msi" && ext != ".msix"
                 && ext != ".cab" && ext != ".sys" && ext != ".ocx" && ext != ".appx")
             {
@@ -28,9 +29,10 @@ public static class FileHelpers
     }
 
     /// <summary>
-    /// Checks whether a file has an embedded Authenticode signature. Used both to skip files
-    /// that are already signed before upload, and to verify that a file returned by the signing
-    /// service actually has a signature attached before treating the download as successful.
+    /// Checks whether a file has an embedded Authenticode signature that still matches it. Used both
+    /// to skip files that are already signed before upload, and to verify that a file returned by the
+    /// signing service is properly signed before treating the download as successful. A file changed
+    /// after it was signed counts as unsigned, so it is signed again instead of shipping broken.
     ///
     /// PE files (exe/dll/sys/ocx) are checked by reading the Certificate Table out of the PE
     /// header, which works on any OS and is authoritative - an unsigned PE has no cert table entry
@@ -108,89 +110,14 @@ public static class FileHelpers
     }
 
     /// <summary>
-    /// Cross-platform Authenticode presence check: locates the Certificate Table entry in the
-    /// PE optional header's data directories and decodes the WIN_CERTIFICATE blob it points at
-    /// as CMS SignedData. Returns false for anything that is not a signed PE file.
+    /// Cross-platform Authenticode check. Returns false for anything that is not a PE file, and for
+    /// a file that cannot be read.
     /// </summary>
     internal static bool HasPeAuthenticodeSignature(string file)
     {
         try
         {
-            using var fs = System.IO.File.OpenRead(file);
-            using var reader = new BinaryReader(fs);
-
-            if (fs.Length < 0x40 || reader.ReadUInt16() != 0x5A4D) // "MZ"
-            {
-                return false;
-            }
-
-            fs.Position = 0x3C;
-            uint peHeaderOffset = reader.ReadUInt32();
-            if (peHeaderOffset + 24 > fs.Length)
-            {
-                return false;
-            }
-
-            fs.Position = peHeaderOffset;
-            if (reader.ReadUInt32() != 0x00004550) // "PE\0\0"
-            {
-                return false;
-            }
-
-            // COFF header is 20 bytes; the optional header follows it.
-            long optionalHeaderOffset = peHeaderOffset + 24;
-            fs.Position = optionalHeaderOffset;
-            ushort magic = reader.ReadUInt16();
-
-            // Data directories start at offset 96 (PE32, magic 0x10B) or 112 (PE32+, magic 0x20B)
-            // within the optional header; the Certificate Table is directory index 4.
-            long dataDirectoriesOffset;
-            if (magic == 0x10B)
-            {
-                dataDirectoriesOffset = optionalHeaderOffset + 96;
-            }
-            else if (magic == 0x20B)
-            {
-                dataDirectoriesOffset = optionalHeaderOffset + 112;
-            }
-            else
-            {
-                return false;
-            }
-
-            fs.Position = dataDirectoriesOffset - 4;
-            uint numberOfRvaAndSizes = reader.ReadUInt32();
-            if (numberOfRvaAndSizes < 5)
-            {
-                return false;
-            }
-
-            fs.Position = dataDirectoriesOffset + 4 * 8;
-            uint certTableOffset = reader.ReadUInt32(); // a file offset, not an RVA
-            uint certTableSize = reader.ReadUInt32();
-
-            // WIN_CERTIFICATE header is 8 bytes: dwLength, wRevision, wCertificateType.
-            if (certTableOffset == 0 || certTableSize < 8
-                || (long)certTableOffset + certTableSize > fs.Length)
-            {
-                return false;
-            }
-
-            fs.Position = certTableOffset;
-            uint certLength = reader.ReadUInt32();
-            fs.Position += 2; // wRevision
-            ushort certType = reader.ReadUInt16();
-
-            const ushort WIN_CERT_TYPE_PKCS_SIGNED_DATA = 0x0002;
-            if (certType != WIN_CERT_TYPE_PKCS_SIGNED_DATA || certLength < 8 || certLength > certTableSize)
-            {
-                return false;
-            }
-
-            byte[] pkcs7 = reader.ReadBytes((int)certLength - 8);
-            var signedCms = new SignedCms();
-            signedCms.Decode(pkcs7);
-            return signedCms.SignerInfos.Count > 0;
+            return Authenticode.GetStatus(file) == SignatureStatus.Signed;
         }
         catch (Exception)
         {
@@ -247,7 +174,7 @@ public static class FileHelpers
         }
     }
 
-    public static List<string> CreateFileList(string[] filepaths, string folder, bool isDetached)
+    public static List<string> CreateFileList(string[] filepaths, string folder, bool isDetached, bool includeSigned = false)
     {
         var files = new List<string>();
         if (!string.IsNullOrWhiteSpace(folder))
@@ -296,7 +223,7 @@ public static class FileHelpers
         var finalFiles = new List<string>();
         foreach (var file in files)
         {
-            if (IsValidFile(file, isDetached) && !HasEmbeddedDigitalSignature(file))
+            if (IsValidFile(file, isDetached) && (includeSigned || !HasEmbeddedDigitalSignature(file)))
             {
                 finalFiles.Add(file);
             }
@@ -326,7 +253,7 @@ public static class FileHelpers
     /// <summary>
     /// Builds a combined file list from folder/file pairs where each folder has its own file patterns.
     /// </summary>
-    public static List<string> CreateFileListFromFolderFilePairs(List<(string Folder, string[] Files)> folderFilePairs, bool isDetached)
+    public static List<string> CreateFileListFromFolderFilePairs(List<(string Folder, string[] Files)> folderFilePairs, bool isDetached, bool includeSigned = false)
     {
         ArgumentNullException.ThrowIfNull(folderFilePairs);
 
@@ -339,7 +266,7 @@ public static class FileHelpers
                 continue;
             }
 
-            allFiles.AddRange(CreateFileList(files, trimmed, isDetached));
+            allFiles.AddRange(CreateFileList(files, trimmed, isDetached, includeSigned));
         }
 
         return allFiles;
@@ -350,7 +277,7 @@ public static class FileHelpers
     /// Each entry is a parent folder paired with its own file patterns.
     /// Added optional exclusion of folder names.
     /// </summary>
-    public static List<string> CreateFileListRecursive(List<(string Folder, string[] Files)> folderFilePairs, bool isDetached, string[]? excludeFolderNames = null)
+    public static List<string> CreateFileListRecursive(List<(string Folder, string[] Files)> folderFilePairs, bool isDetached, string[]? excludeFolderNames = null, bool includeSigned = false)
     {
         ArgumentNullException.ThrowIfNull(folderFilePairs);
         var excludeSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -446,7 +373,7 @@ public static class FileHelpers
         var finalFiles = new List<string>();
         foreach (var file in allFiles)
         {
-            if (IsValidFile(file, isDetached) && !HasEmbeddedDigitalSignature(file))
+            if (IsValidFile(file, isDetached) && (includeSigned || !HasEmbeddedDigitalSignature(file)))
             {
                 finalFiles.Add(file);
             }
@@ -633,7 +560,7 @@ public static class FileHelpers
                 {
                     failures.Add((duplicateFull, isDetached
                         ? "Copied detached signature is missing or invalid."
-                        : "Copied file is missing a digital signature."));
+                        : "Copied file has no digital signature that matches it."));
                     continue;
                 }
 

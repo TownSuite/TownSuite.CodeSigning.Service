@@ -78,6 +78,29 @@ All folder modes can be combined. Files from every source are merged, deduplicat
 ```
 
 
+## Checking signatures
+
+`-status` signs nothing. It prints one line of JSON per matched file, works offline on any OS, and needs no `-url` or `-token`. It takes the same file options as signing.
+
+```bash
+./TownSuite.CodeSigning.Client -status -rfolder "/path/to/publish|*.dll;*.exe" -excludefolders "obj;Debug"
+```
+
+```json
+{"path":"/path/to/publish/app.dll","status":"Signed","company":"TownSuite","product":"App","copyright":null}
+```
+
+| Status | Meaning |
+|---|---|
+| `Signed` | The file has an embedded Authenticode signature that matches it. |
+| `NotSigned` | The file has no embedded signature. Signatures kept in a Windows catalog are not seen. |
+| `HashMismatch` | The file or its signature was changed after signing. Signing it again replaces the signature. |
+| `Unsupported` | Not a PE file, for example an msi, cab or msix. |
+
+`Signed` means the file is unchanged since it was signed. It doesn't say who signed it, whether the certificate is trusted, or whether the timestamp is valid.
+
+The exit code is 0 when the files could be read, whatever their status, and not 0 when no file matched.
+
 ## Detached signing (zip/update package)
 
 You can create a detached PKCS#7 (.sig) for an update package (zip). This is useful when your build server produces an update .zip that should be signed separately from the individual exe/dll code signing.
