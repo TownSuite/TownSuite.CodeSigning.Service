@@ -151,6 +151,10 @@ Notes:
 - Duplicate zip content across multiple folders is deduplicated by the client; signatures are created once and copied to duplicates.
 
 
+# Large batches
+
+`signtool` gets the files of a batch on its command line, which Windows limits. The service splits a large batch over several `signtool` commands, about 140 files each, and runs them one after another. `SigntoolTimeoutInMs` is per file, so each command may take that long times its number of files. The batch is signed only if every command succeeds.
+
 # Restarts
 
 Batch signing jobs survive a restart of the service, including a crash. Each job is a folder in the working folder with the uploaded files and a small `.job` file, and the service queues every unfinished job again when it starts. A job that was being signed starts again from the original upload. After three interrupted attempts it is reported as failed.

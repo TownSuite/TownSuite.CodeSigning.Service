@@ -23,6 +23,10 @@ namespace TownSuite.CodeSigning.Service
         // not depend on the timestamp authority; see SigningHealthCheck.
         readonly string _signToolOptions;
 
+        // Windows refuses a command line over 32,767 characters, and cmd.exe one over 8,191, which
+        // counts when SignToolPath is a script. Shorter commands also time out sooner.
+        private const int MaxCommandLineLength = 8000;
+
         public Signer(Settings settings, ILogger logger)
             : this(settings, logger, settings.SignToolOptions)
         {
@@ -51,26 +55,64 @@ namespace TownSuite.CodeSigning.Service
             }
         }
 
+        /// <summary>
+        /// Signs the files, with more than one signtool command when they do not fit on one. Stops at
+        /// the first command that fails; the message is the output of the last command that ran.
+        /// </summary>
         public async Task<(bool IsSigned, string Message)> SignAsync(string workingDir, string[] files)
         {
+            (bool IsSigned, string Message) result = default;
+            foreach (string[] commandFiles in SplitIntoCommands(files))
+            {
+                result = await RunSignToolAsync(workingDir, commandFiles);
+                if (!result.IsSigned)
+                {
+                    break;
+                }
+            }
+            return result;
+        }
+
+        /// <summary>Always at least one command, so that a batch without files still fails.</summary>
+        private IEnumerable<string[]> SplitIntoCommands(string[] files)
+        {
+            int available = MaxCommandLineLength - _settings.SignToolPath.Length - GetArguments([]).Length;
+            var command = new List<string>();
+            int length = 0;
+            foreach (string file in files)
+            {
+                if (command.Count > 0 && length + file.Length + 1 > available)
+                {
+                    yield return command.ToArray();
+                    command.Clear();
+                    length = 0;
+                }
+                command.Add(file);
+                length += file.Length + 1;
+            }
+            yield return command.ToArray();
+        }
+
+        private string GetArguments(string[] files)
+        {
+            string options = files.Length == 1
+                ? _signToolOptions.Replace("{FilePath}", files[0])
+                : _signToolOptions.Replace("\"{FilePath}\"", string.Join(" ", files));
+            return options.Replace("{BaseDirectory}", AppContext.BaseDirectory + System.IO.Path.DirectorySeparatorChar);
+        }
+
+        private async Task<(bool IsSigned, string Message)> RunSignToolAsync(string workingDir, string[] files)
+        {
+            lock (_msgLock)
+            {
+                msg.Clear();
+            }
+
             using var timeout = new CancellationTokenSource(_settings.SigntoolTimeoutInMs * files.Length);
 
             using var p = new System.Diagnostics.Process();
             p.StartInfo.FileName = _settings.SignToolPath;
-
-            if (files.Length == 1)
-            {
-                p.StartInfo.Arguments = _signToolOptions
-                    .Replace("{FilePath}", files[0])
-                    .Replace("{BaseDirectory}", AppContext.BaseDirectory + System.IO.Path.DirectorySeparatorChar);
-            }
-            else
-            {
-                p.StartInfo.Arguments = _signToolOptions
-                    .Replace("\"{FilePath}\"", string.Join(" ", files))
-                    .Replace("{BaseDirectory}", AppContext.BaseDirectory + System.IO.Path.DirectorySeparatorChar);
-            }
-
+            p.StartInfo.Arguments = GetArguments(files);
             p.StartInfo.WorkingDirectory = workingDir;
             p.StartInfo.UseShellExecute = false;
             p.StartInfo.ErrorDialog = false;
