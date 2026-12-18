@@ -76,6 +76,16 @@ namespace TownSuite.CodeSigning.ClientTests
         }
 
         [Test]
+        public async Task ServiceIsUnhealthyAtTheStart_TheClientWaits()
+        {
+            var service = new RestartingService("health 503", "health", "health 503");
+            var client = new SigningClient(new HttpClient(service), "http://localhost:5000/sign",
+                TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(10));
+
+            Assert.That(await client.WaitForService(), Is.True);
+        }
+
+        [Test]
         public async Task ServiceThatStaysAway_FailsTheFile()
         {
             var failures = await Sign(new RestartingService([.. Enumerable.Repeat("health", 1000)]), outageLimitMs: 100);
