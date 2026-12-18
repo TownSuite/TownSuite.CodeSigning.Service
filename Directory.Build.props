@@ -1,8 +1,8 @@
 <Project>
   <PropertyGroup>
-    <AssemblyVersion>26.10.10</AssemblyVersion>
-    <FileVersion>26.10.10</FileVersion>
-    <Version>26.10.10</Version>
+    <AssemblyVersion>26.10.11</AssemblyVersion>
+    <FileVersion>26.10.11</FileVersion>
+    <Version>26.10.11</Version>
     <Deterministic>true</Deterministic>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
     <Company>TownSuite Municipal Software Inc.</Company>
