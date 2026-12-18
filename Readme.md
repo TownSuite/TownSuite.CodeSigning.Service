@@ -69,6 +69,24 @@ Multiple recursive roots with different patterns:
 .\TownSuite.CodeSigning.Client.exe -rfolder "C:\publish|*.dll;*.exe" -rfolder "C:\other|mylib.dll" -timeout 30000 -url "https://localhost:5000" -token "the token"
 ```
 
+## Signing inside NuGet packages (.nupkg)
+
+Use `-nupkg` to sign the `.dll` and `.exe` files inside NuGet packages. A `.nupkg` is a zip, so the client extracts each package, sends its binaries through the same batch signing flow (deduplication included), and repacks the package with the signed files — inside-out, like [dotnet/sign](https://github.com/dotnet/sign), but with the TownSuite signing service instead of Azure Key Vault.
+
+Takes the same `folder|patterns` syntax as `-folders` (`-nupkg "C:\packages|*.nupkg"`), or explicit package paths separated by `;` (`-nupkg "C:\packages\a.nupkg;C:\other\b.nupkg"`). Can be specified multiple times.
+
+Notes:
+
+- Entries keep their name, order, timestamp and unix attributes; non-binary entries (`.ps1`, `.md`, `.rels`, …) are copied through untouched. Per-entry compression levels are not preserved (zip does not expose them for reading); entries are deflated.
+- With `-detached`, a `.sig` sidecar is added inside the package next to each signed file.
+- The `.nupkg` itself is not Authenticode-signed — NuGet package signing (a repository counter-signature over the package) is a separate concern.
+- If any file in the batch fails, no package is repacked: the originals are left untouched.
+- `-status` does not look inside packages.
+
+```powershell
+.\TownSuite.CodeSigning.Client.exe -nupkg "C:\packages|*.nupkg" -timeout 30000 -url "https://localhost:5000" -token "the token"
+```
+
 ## Combining options
 
 All folder modes can be combined. Files from every source are merged, deduplicated by SHA-256, signed once, and the signed copy is copied back to all duplicate locations.
