@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
@@ -9,6 +9,8 @@ string[] filepaths = null;
 string folder = string.Empty;
 var folderFilePairs = new List<(string Folder, string[] Files)>();
 var recursiveFolderFilePairs = new List<(string Folder, string[] Files)>();
+var nupkgFolderFilePairs = new List<(string Folder, string[] Files)>();
+var nupkgFilePaths = new List<string>();
 string url = string.Empty;
 string baseurl = string.Empty;
 string token = string.Empty;
@@ -56,6 +58,21 @@ for (int i = 0; i < args.Length; i++)
         string folderPath = value[..pipeIndex].Trim();
         string[] filePatterns = value[(pipeIndex + 1)..].Split(";", StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         recursiveFolderFilePairs.Add((folderPath, filePatterns));
+    }
+    else if (string.Equals(args[i], "-nupkg", StringComparison.InvariantCultureIgnoreCase))
+    {
+        string value = args[i + 1];
+        int pipeIndex = value.IndexOf('|');
+        if (pipeIndex >= 0)
+        {
+            string folderPath = value[..pipeIndex].Trim();
+            string[] filePatterns = value[(pipeIndex + 1)..].Split(";", StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            nupkgFolderFilePairs.Add((folderPath, filePatterns));
+        }
+        else
+        {
+            nupkgFilePaths.AddRange(value.Split(";", StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries));
+        }
     }
     else if (string.Equals(args[i], "-folder", StringComparison.InvariantCultureIgnoreCase))
     {
@@ -134,9 +151,10 @@ if (string.IsNullOrWhiteSpace(baseurl))
 }
 
 
-if ((filepaths == null || filepaths.Length == 0) && folderFilePairs.Count == 0 && recursiveFolderFilePairs.Count == 0)
+if ((filepaths == null || filepaths.Length == 0) && folderFilePairs.Count == 0 && recursiveFolderFilePairs.Count == 0
+    && nupkgFolderFilePairs.Count == 0 && nupkgFilePaths.Count == 0)
 {
-    Console.WriteLine("-file must be set (or use -folders / -rfolder)");
+    Console.WriteLine("-file must be set (or use -folders / -rfolder / -nupkg)");
     PrintHelp();
     System.Environment.Exit(-1);
 }
@@ -242,6 +260,13 @@ void PrintHelp()
     Console.WriteLine("    A parent folder path and file patterns separated by |. Files within are ; separated.");
     Console.WriteLine("    Recursively scans all subdirectories for matching files.");
     Console.WriteLine("    Can be specified multiple times. Duplicates are detected and signed once.");
+    Console.WriteLine("-nupkg \"folder|*.nupkg\" or -nupkg \"path\\to\\package.nupkg\"");
+    Console.WriteLine("    Sign the .dll and .exe files inside NuGet packages. A .nupkg is a zip: the package is");
+    Console.WriteLine("    extracted, its binaries go through the same batch signing flow, and the package is");
+    Console.WriteLine("    repacked with the signed files (inside-out, like dotnet/sign).");
+    Console.WriteLine("    Can be specified multiple times; entries without a | are explicit package paths (; separated).");
+    Console.WriteLine("    With -detached a .sig sidecar is added inside the package next to each signed file.");
+    Console.WriteLine("    The .nupkg itself is not Authenticode-signed (NuGet package signing is separate).");
     Console.WriteLine("-excludefolders \"name1;name2;name3\"");
     Console.WriteLine("    Semicolon separated folder names to exclude from recursive searches (e.g. obj;bin;node_modules).");
     Console.WriteLine("-url \"url to signing server\"");
@@ -254,6 +279,7 @@ void PrintHelp()
     Console.WriteLine("    Sign nothing. Print one line of JSON per matched file: its path, its status (Signed, NotSigned,");
     Console.WriteLine("    HashMismatch or Unsupported) and who its version information says it belongs to.");
     Console.WriteLine("    Works offline on any OS, without -url or -token.");
+    Console.WriteLine("    Does not look inside .nupkg packages.");
     Console.WriteLine("-ignorecerts");
     Console.WriteLine("    If set, accept any HTTPS server certificate (insecure - for testing only)");
     Console.WriteLine("-timeout \"10000\"");
@@ -299,7 +325,59 @@ List<string> ListFiles(bool includeSigned)
 
 async Task<bool> ProcessFiles(string url, bool quickFail, bool ignoreFailures, bool detached)
 {
+    // Open any .nupkg containers first so their inner binaries join the normal signing batch.
+    var nupkgs = NupkgContainer.FindNupkgs(nupkgFolderFilePairs, nupkgFilePaths);
+    var packages = new List<NupkgContainer.ExtractedPackage>();
+    bool packageFailures = false;
+    foreach (var nupkg in nupkgs)
+    {
+        try
+        {
+            if (NupkgContainer.HasPackageSignature(nupkg))
+            {
+                Console.WriteLine($"Skipping package {nupkg}: it already contains a package signature " +
+                                  "(.signature.p7s). Signing the binaries inside would invalidate that " +
+                                  "signature and restore would fail its integrity check (NU3008). " +
+                                  "The package is left untouched.");
+                packageFailures = true;
+                continue;
+            }
+
+            var package = NupkgContainer.Extract(nupkg, detached);
+            packages.Add(package);
+            Console.WriteLine($"Package {nupkg}: {package.FilesToSign.Count} file(s) to sign " +
+                              $"out of {package.Entries.Count(e => !e.IsDirectory)} entries.");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Failed to open package: {nupkg}");
+            Console.WriteLine(ex.Message);
+            packageFailures = true;
+        }
+    }
+
+    try
+    {
+        bool failures = await ProcessFilesInner(url, quickFail, ignoreFailures, detached, packages);
+        return failures || packageFailures;
+    }
+    finally
+    {
+        foreach (var package in packages)
+        {
+            NupkgContainer.Cleanup(package);
+        }
+    }
+}
+
+async Task<bool> ProcessFilesInner(string url, bool quickFail, bool ignoreFailures, bool detached,
+    List<NupkgContainer.ExtractedPackage> packages)
+{
     var files = ListFiles(includeSigned: false);
+    foreach (var package in packages)
+    {
+        files.AddRange(package.FilesToSign);
+    }
 
     if (files.Count == 0)
     {
@@ -366,6 +444,19 @@ async Task<bool> ProcessFiles(string url, bool quickFail, bool ignoreFailures, b
             }
             return true;
         }
+    }
+
+    // Everything signed: rebuild each package around its signed files. A failure anywhere above
+    // returned early, so an unsigned file can never end up repacked into a package.
+    foreach (var package in packages)
+    {
+        if (package.FilesToSign.Count == 0)
+        {
+            Console.WriteLine($"Package {package.NupkgPath}: nothing to sign inside (no unsigned .dll/.exe found).");
+            continue;
+        }
+
+        NupkgContainer.Repack(package, detached);
     }
 
     return false;
