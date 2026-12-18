@@ -328,11 +328,21 @@ async Task<bool> ProcessFiles(string url, bool quickFail, bool ignoreFailures, b
     // Open any .nupkg containers first so their inner binaries join the normal signing batch.
     var nupkgs = NupkgContainer.FindNupkgs(nupkgFolderFilePairs, nupkgFilePaths);
     var packages = new List<NupkgContainer.ExtractedPackage>();
-    bool packageOpenFailures = false;
+    bool packageFailures = false;
     foreach (var nupkg in nupkgs)
     {
         try
         {
+            if (NupkgContainer.HasPackageSignature(nupkg))
+            {
+                Console.WriteLine($"Skipping package {nupkg}: it already contains a package signature " +
+                                  "(.signature.p7s). Signing the binaries inside would invalidate that " +
+                                  "signature and restore would fail its integrity check (NU3008). " +
+                                  "The package is left untouched.");
+                packageFailures = true;
+                continue;
+            }
+
             var package = NupkgContainer.Extract(nupkg, detached);
             packages.Add(package);
             Console.WriteLine($"Package {nupkg}: {package.FilesToSign.Count} file(s) to sign " +
@@ -342,14 +352,14 @@ async Task<bool> ProcessFiles(string url, bool quickFail, bool ignoreFailures, b
         {
             Console.WriteLine($"Failed to open package: {nupkg}");
             Console.WriteLine(ex.Message);
-            packageOpenFailures = true;
+            packageFailures = true;
         }
     }
 
     try
     {
         bool failures = await ProcessFilesInner(url, quickFail, ignoreFailures, detached, packages);
-        return failures || packageOpenFailures;
+        return failures || packageFailures;
     }
     finally
     {

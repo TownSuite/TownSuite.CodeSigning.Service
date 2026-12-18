@@ -125,6 +125,19 @@ internal static class NupkgContainer
     }
 
     /// <summary>
+    /// True if the package already carries a NuGet package signature (a .signature.p7s part,
+    /// e.g. counter-signed by nuget.org or signed by the author). Signing the binaries inside
+    /// would invalidate that signature and restore would fail its integrity check (NU3008),
+    /// so such packages must be left untouched.
+    /// </summary>
+    public static bool HasPackageSignature(string nupkgPath)
+    {
+        using var archive = ZipFile.OpenRead(nupkgPath);
+        return archive.Entries.Any(e =>
+            e.FullName.EndsWith(".signature.p7s", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
     /// Extracts a .nupkg to a fresh temp folder and records the ordered entry manifest.
     /// Rejects entries whose path would escape the temp folder (zip-slip).
     /// </summary>
@@ -183,11 +196,27 @@ internal static class NupkgContainer
     /// name, order, timestamp and unix attributes. Entries are deflated; per-entry compression
     /// levels are not readable back from a zip via ZipArchive, so the original level cannot be
     /// preserved exactly. In detached mode a .sig sidecar produced next to a signed inner file
-    /// is added to the package as well. The original package is replaced only once the new one
-    /// is fully written.
+    /// is added to the package as well; a .sig entry the fresh sidecar replaces (a package an
+    /// earlier run already signed) is not carried through, so the name is never written twice.
+    /// The original package is replaced only once the new one is fully written.
     /// </summary>
     public static void Repack(ExtractedPackage package, bool detached)
     {
+        // In detached mode a fresh .sig sidecar is appended for every signed file. When the
+        // package already carried that .sig (an earlier run signed it), the stale entry must
+        // not also be written from the manifest, or the zip would hold the name twice.
+        var supersededSigNames = new HashSet<string>(StringComparer.Ordinal);
+        if (detached)
+        {
+            foreach (var info in package.Entries)
+            {
+                if (info.TempPath is not null && File.Exists(info.TempPath + ".sig"))
+                {
+                    supersededSigNames.Add(info.Name + ".sig");
+                }
+            }
+        }
+
         string tempOutput = package.NupkgPath + ".signing-tmp";
         try
         {
@@ -201,6 +230,12 @@ internal static class NupkgContainer
                         var directoryEntry = archive.CreateEntry(info.Name, CompressionLevel.Optimal);
                         directoryEntry.LastWriteTime = info.LastWriteTime;
                         directoryEntry.ExternalAttributes = info.ExternalAttributes;
+                        continue;
+                    }
+
+                    if (supersededSigNames.Contains(info.Name))
+                    {
+                        // Stale sidecar from an earlier run; the fresh one is appended below.
                         continue;
                     }
 

@@ -239,4 +239,83 @@ public class NupkgContainerTests
 
         Assert.That(result, Is.EquivalentTo(new[] { found, explicitPackage }));
     }
+
+    [Test]
+    public void HasPackageSignature_DetectsExistingPackageSignature()
+    {
+        string signedPackage = CreateTestPackage("signed.nupkg",
+            ("test.nuspec", Text("<nuspec />")),
+            ("test.1.0.0.signature.p7s", Text("p7s-bytes")),
+            ("lib/a.dll", Convert.FromBase64String(_unsignedDllBytes)));
+        string plainPackage = CreateTestPackage("plain.nupkg",
+            ("test.nuspec", Text("<nuspec />")),
+            ("lib/a.dll", Convert.FromBase64String(_unsignedDllBytes)));
+
+        Assert.IsTrue(NupkgContainer.HasPackageSignature(signedPackage));
+        Assert.IsFalse(NupkgContainer.HasPackageSignature(plainPackage));
+    }
+
+    [Test]
+    public void Repack_DetachedMode_ReplacesStaleSigEntry_InsteadOfDuplicatingIt()
+    {
+        // A package an earlier -detached run already signed: the stale lib/a.dll.sig must be
+        // replaced by the fresh sidecar, not written into the zip a second time.
+        string package = CreateTestPackage(entries: new[]
+        {
+            ("lib/a.dll", Convert.FromBase64String(_unsignedDllBytes)),
+            ("lib/a.dll.sig", Text("stale-sig")),
+            ("notes.txt", Text("must survive")),
+        });
+
+        var extracted = NupkgContainer.Extract(package, detached: true);
+        try
+        {
+            string dll = extracted.FilesToSign[0];
+            File.WriteAllBytes(dll, Text("signed-bytes"));
+            File.WriteAllText(dll + ".sig", "fresh-sig");
+
+            NupkgContainer.Repack(extracted, detached: true);
+
+            using var archive = ZipFile.OpenRead(package);
+            Assert.That(archive.Entries.Select(e => e.FullName),
+                Is.EqualTo(new[] { "lib/a.dll", "notes.txt", "lib/a.dll.sig" }));
+            Assert.That(ReadEntry(archive, "lib/a.dll.sig").Content, Is.EqualTo(Text("fresh-sig")));
+            Assert.That(ReadEntry(archive, "notes.txt").Content, Is.EqualTo(Text("must survive")));
+        }
+        finally
+        {
+            NupkgContainer.Cleanup(extracted);
+        }
+    }
+
+    [Test]
+    public void Repack_DetachedMode_KeepsSigEntry_WhoseFileWasNotResigned()
+    {
+        // Only sidecars for files signed in this run replace existing entries; a .sig whose
+        // file was not signed passes through untouched.
+        string package = CreateTestPackage(entries: new[]
+        {
+            ("lib/a.dll", Convert.FromBase64String(_unsignedDllBytes)),
+            ("tools/x.ps1.sig", Text("ps1-sig")),
+        });
+
+        var extracted = NupkgContainer.Extract(package, detached: true);
+        try
+        {
+            string dll = extracted.FilesToSign[0];
+            File.WriteAllBytes(dll, Text("signed-bytes"));
+            File.WriteAllText(dll + ".sig", "fresh-sig");
+
+            NupkgContainer.Repack(extracted, detached: true);
+
+            using var archive = ZipFile.OpenRead(package);
+            Assert.That(archive.Entries.Select(e => e.FullName),
+                Is.EqualTo(new[] { "lib/a.dll", "tools/x.ps1.sig", "lib/a.dll.sig" }));
+            Assert.That(ReadEntry(archive, "tools/x.ps1.sig").Content, Is.EqualTo(Text("ps1-sig")));
+        }
+        finally
+        {
+            NupkgContainer.Cleanup(extracted);
+        }
+    }
 }

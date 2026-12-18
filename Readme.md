@@ -78,7 +78,8 @@ Takes the same `folder|patterns` syntax as `-folders` (`-nupkg "C:\packages|*.nu
 Notes:
 
 - Entries keep their name, order, timestamp and unix attributes; non-binary entries (`.ps1`, `.md`, `.rels`, …) are copied through untouched. Per-entry compression levels are not preserved (zip does not expose them for reading); entries are deflated.
-- With `-detached`, a `.sig` sidecar is added inside the package next to each signed file.
+- With `-detached`, a `.sig` sidecar is added inside the package next to each signed file. If the package was signed by an earlier run, the stale `.sig` entry is replaced by the fresh one rather than duplicated.
+- A package that already carries a NuGet package signature (`.signature.p7s`, e.g. counter-signed by nuget.org or signed by the author) is skipped and left untouched: signing the binaries inside would invalidate it and restore would fail with NU3008. The run fails so nothing passes silently.
 - The `.nupkg` itself is not Authenticode-signed — NuGet package signing (a repository counter-signature over the package) is a separate concern.
 - If any file in the batch fails, no package is repacked: the originals are left untouched.
 - `-status` does not look inside packages.
